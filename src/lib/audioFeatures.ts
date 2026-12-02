@@ -21,7 +21,7 @@ export interface PrecomputedAudioTimeline {
   frames: VisemeState[];
 }
 
-export const VISUAL_AUDIO_LEAD_FRAMES_25FPS = 4.5;
+export const VISUAL_AUDIO_LEAD_FRAMES_25FPS = 2.0;
 export const VISUAL_AUDIO_LEAD_SEC = VISUAL_AUDIO_LEAD_FRAMES_25FPS / 25;
 
 function clamp(v: number, min: number, max: number): number {
@@ -854,5 +854,4 @@ export function sampleTimelineAt(
 ): VisemeState {
   return sampleTimelineAtInto(timeline, timeSec, sensitivity, createEmptyVisemeState());
 }
-
 

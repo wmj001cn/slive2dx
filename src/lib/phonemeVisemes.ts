@@ -47,6 +47,9 @@ export interface SpeechPlaybackTracker {
   schedule: SpeechVisemeSchedule | null;
 }
 
+type Burst = { start: number; end: number };
+type ClauseGroup = { visemes: PhonemeViseme[]; pauseAfter: number };
+
 // ============================================================================
 // 1. MANDARIN PINYIN INITIAL + FINAL PHONEME ENGINE
 // ============================================================================
@@ -919,6 +922,9 @@ export function wordToVisemes(rawWord: string): PhonemeViseme[] {
   const lower = trimmed.toLowerCase().replace(/[^a-z0-9]/g, '');
   if (!lower) return [];
 
+  const cmu = cmuToVisemes(lower);
+  if (cmu) return cmu;
+
   const dictMatch = ENGLISH_PRONUNCIATION_DICT.get(lower);
   if (dictMatch) {
     return dictMatch.map((v) => ({ ...v }));
@@ -1082,6 +1088,87 @@ const R_OA = DIGRAPH_RULE_MAP.get('oa')!;
 const R_ER = DIGRAPH_RULE_MAP.get('er')!;
 const R_AR = DIGRAPH_RULE_MAP.get('ar')!;
 const R_OR = DIGRAPH_RULE_MAP.get('or')!;
+
+let cmuDict: Record<string, string> | null = null;
+let cmuDictLoad: Promise<void> | null = null;
+
+export function preloadCmuDict(): Promise<void> {
+  if (cmuDict) return Promise.resolve();
+  if (!cmuDictLoad) {
+    cmuDictLoad = import('cmu-pronouncing-dictionary')
+      .then((module) => {
+        cmuDict = module.dictionary;
+      })
+      .catch((error: unknown) => {
+        console.warn('CMU pronunciation dictionary unavailable; using letter-based phonemes.', error);
+        cmuDictLoad = null;
+      });
+  }
+  return cmuDictLoad;
+}
+
+const S = SINGLE_RULES;
+const v = (base: PhonemeViseme, overrides: Partial<PhonemeViseme>): PhonemeViseme => ({
+  ...base,
+  ...overrides,
+});
+const ARPA: Record<string, PhonemeViseme[]> = {
+  AA: [S.a],
+  AE: [v(S.a, { openness: 0.74, spread: 0.26 })],
+  AH: [v(S.a, { openness: 0.5, spread: 0.08, weight: 1.0 })],
+  AO: [R_AU],
+  AW: [S.a, R_OW],
+  AY: [S.a, S.i],
+  EH: [S.e],
+  ER: [R_ER],
+  EY: [S.e, S.i],
+  IH: [v(S.i, { openness: 0.38, spread: 0.28 })],
+  IY: [R_EE],
+  OW: [R_OA],
+  OY: [S.o, S.i],
+  UH: [v(S.u, { openness: 0.4 })],
+  UW: [R_OO],
+  B: [S.b],
+  P: [S.p],
+  M: [S.m],
+  F: [S.f],
+  V: [S.v],
+  TH: [R_TH],
+  DH: [R_TH],
+  S: [S.s],
+  Z: [S.z],
+  SH: [R_SH],
+  ZH: [R_SH],
+  CH: [R_CH],
+  JH: [R_CH],
+  T: [S.t],
+  D: [S.d],
+  N: [S.n],
+  L: [S.l],
+  R: [S.r],
+  K: [S.k],
+  G: [S.g],
+  NG: [R_NG],
+  W: [S.w],
+  Y: [S.y],
+  HH: [],
+};
+
+function cmuToVisemes(word: string): PhonemeViseme[] | null {
+  const entry = cmuDict?.[word];
+  if (!entry) return null;
+
+  const out: PhonemeViseme[] = [];
+  for (const phoneme of entry.split(' ')) {
+    const stressed = phoneme.endsWith('1');
+    const mapped = ARPA[phoneme.replace(/[0-9]/g, '')];
+    if (!mapped) continue;
+    for (const viseme of mapped) {
+      out.push({ ...viseme, weight: viseme.weight * (stressed ? 1.15 : 1) });
+    }
+  }
+  return out.length > 0 ? consolidateKeyVisemes(out) : null;
+}
 
 const ENGLISH_PRONUNCIATION_DICT = new Map<string, PhonemeViseme[]>([
   ['one', [SINGLE_RULES.w, SINGLE_RULES.u, SINGLE_RULES.n]],
@@ -1628,6 +1715,41 @@ export function sampleSpeechSchedule(
   return sampleSpeechScheduleInto(tracker, nowMs, sensitivity, createEmptyVisemeState(), leadSec);
 }
 
+function reconcileBurstsAndGroups(bursts: Burst[], groups: ClauseGroup[]): void {
+  while (bursts.length > groups.length && bursts.length > 1) {
+    let best = 0;
+    let bestGap = Infinity;
+    for (let i = 0; i < bursts.length - 1; i++) {
+      const gap = bursts[i + 1].start - bursts[i].end;
+      if (gap < bestGap) {
+        bestGap = gap;
+        best = i;
+      }
+    }
+    bursts.splice(best, 2, {
+      start: bursts[best].start,
+      end: bursts[best + 1].end,
+    });
+  }
+
+  while (groups.length > bursts.length && groups.length > 1) {
+    let best = 0;
+    let bestPause = Infinity;
+    for (let i = 0; i < groups.length - 1; i++) {
+      if (groups[i].pauseAfter < bestPause) {
+        bestPause = groups[i].pauseAfter;
+        best = i;
+      }
+    }
+    const first = groups[best];
+    const second = groups[best + 1];
+    groups.splice(best, 2, {
+      visemes: [...first.visemes, ...second.visemes],
+      pauseAfter: second.pauseAfter,
+    });
+  }
+}
+
 /**
  * Fuses an AudioBuffer PCM energy/silence timeline with text phoneme cues using
  * cumulative voiced-speech energy alignment so pauses between phrases never cause
@@ -1645,7 +1767,7 @@ export function applyPhonemesToAudioTimeline(
 
   // Single combined pass builds both flat allVisemes and pause-separated clauseGroups
   const allVisemes: PhonemeViseme[] = [];
-  const clauseGroups: Array<{ visemes: PhonemeViseme[] }> = [];
+  const clauseGroups: ClauseGroup[] = [];
   let currentGroup: PhonemeViseme[] = [];
   for (let wi = 0; wi < schedule.words.length; wi++) {
     const w = schedule.words[wi];
@@ -1660,12 +1782,12 @@ export function applyPhonemesToAudioTimeline(
       currentGroup.push(item);
     }
     if (w.pauseAfterSec >= 0.14 && wi < schedule.words.length - 1 && currentGroup.length > 0) {
-      clauseGroups.push({ visemes: currentGroup });
+      clauseGroups.push({ visemes: currentGroup, pauseAfter: w.pauseAfterSec });
       currentGroup = [];
     }
   }
   if (currentGroup.length > 0) {
-    clauseGroups.push({ visemes: currentGroup });
+    clauseGroups.push({ visemes: currentGroup, pauseAfter: 0 });
   }
   if (allVisemes.length === 0) return timeline;
 
@@ -1707,6 +1829,7 @@ export function applyPhonemesToAudioTimeline(
   const frameClauseProgress = new Float64Array(frameCount);
   const frameClauseIndex = new Int32Array(frameCount).fill(-1);
 
+  reconcileBurstsAndGroups(acousticBursts, clauseGroups);
   const canAnchorClauses =
     clauseGroups.length > 1 &&
     acousticBursts.length === clauseGroups.length;
@@ -1764,6 +1887,9 @@ export function applyPhonemesToAudioTimeline(
     return sampleVisemesAtProgress(allVisemes, p, frames[frameIdx].speechRate);
   };
 
+  const lipLead = Math.round(timeline.fps * 0.055);
+  const jawLead = Math.round(timeline.fps * 0.02);
+  const cl = (i: number) => Math.max(0, Math.min(frameCount - 1, i));
   const rawFused: VisemeState[] = new Array(frameCount);
 
   for (let idx = 0; idx < frameCount; idx++) {
@@ -1785,11 +1911,13 @@ export function applyPhonemesToAudioTimeline(
       continue;
     }
 
-    let phon = samplePhonemeAtIdx(idx);
+    const phon = samplePhonemeAtIdx(idx);
+    const phonJaw = samplePhonemeAtIdx(cl(idx + jawLead));
+    const lipShape = phon.lipPress >= 0.6 ? phon : samplePhonemeAtIdx(cl(idx + lipLead));
 
     // Local +/-35ms acoustic stop-valley snapping for bilabial M/B/P closures
     let phonLipPress = phon.lipPress;
-    let phonOpenness = phon.openness;
+    let phonOpenness = phon.lipPress >= 0.6 ? phon.openness : phonJaw.openness;
     if (phonLipPress < 0.5 && frame.openness < 0.16 && frame.lipPress > 0.35) {
       let bestPress = 0;
       for (let d = 1; d <= valleyRadius; d++) {
@@ -1880,10 +2008,12 @@ export function applyPhonemesToAudioTimeline(
     rawFused[idx] = {
       ...frame,
       openness: blendedOpen,
-      spread: frame.spread * audioShapeW + phon.spread * phonShapeW,
+      spread: frame.spread * audioShapeW + lipShape.spread * phonShapeW,
       roundness: Math.max(
-        frame.roundness * audioShapeW + phon.roundness * phonShapeW * flowRoundScale,
-        phon.roundness >= 0.8 ? phon.roundness * 0.78 * effFade * flowRoundScale : 0
+        frame.roundness * audioShapeW + lipShape.roundness * phonShapeW * flowRoundScale,
+        lipShape.roundness >= 0.8
+          ? lipShape.roundness * 0.78 * effFade * flowRoundScale
+          : 0
       ),
       tongueLift: (targetTongue * 0.97 + frame.tongueLift * 0.03) * effFade,
       tongueCurl: (targetCurl * 0.97 + frame.tongueCurl * 0.03) * effFade,

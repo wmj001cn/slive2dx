@@ -94,6 +94,7 @@ import {
 import {
   applyPhonemesToAudioTimeline,
   buildSpeechVisemeSchedule,
+  preloadCmuDict,
   sampleSpeechScheduleInto,
   type SpeechPlaybackTracker,
 } from './lib/phonemeVisemes';
@@ -420,6 +421,10 @@ function resolveInitialAnchorSetup(): {
 }
 
 export default function App() {
+  useEffect(() => {
+    void preloadCmuDict();
+  }, []);
+
   const initialSetupRef = useRef<ReturnType<typeof resolveInitialAnchorSetup> | null>(
     null
   );
@@ -1990,7 +1995,7 @@ export default function App() {
               (audioCtx as AudioContext & { outputLatency?: number }).outputLatency ||
               audioCtx.baseLatency ||
               0.015;
-            const speakerLatency = 0;
+            const speakerLatency = Math.min(0.18, Math.max(0, ctxLatency));
             const rawElapsed =
               audioCtx.currentTime - activePlayback.startTime - speakerLatency + visualLeadSec;
             const dur = activePlayback.timeline.duration;
@@ -2027,7 +2032,7 @@ export default function App() {
               (audioCtx as AudioContext & { outputLatency?: number }).outputLatency ||
               audioCtx.baseLatency ||
               0.015;
-            const speakerLatency = 0;
+            const speakerLatency = Math.min(0.18, Math.max(0, ctxLatency));
             const nowT = audioCtx.currentTime - speakerLatency + visualLeadSec;
             while (
               liveCallChunksRef.current.length > 0 &&
